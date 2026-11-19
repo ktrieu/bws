@@ -5,6 +5,7 @@
     frontend_path: "{{ local_repo }}/frontend"
     web_server_name: catshi.fun
     remote_web_path: "{{ ansible_facts['user_dir'] }}/catshi-web"
+    remote_compose_path: "{{ ansible_facts['user_dir'] }}/catshi-compose"
     catshi_api_port: 12001
   vars_files:
     - vault.yml
@@ -77,14 +78,26 @@
     retries: 40
     delay: 30
     changed_when: false
+  # Images come prebuilt from GHCR, so the VPS only needs the compose files, not the whole repo.
+  - name: Create remote compose directory
+    ansible.builtin.file:
+      path: "{{ remote_compose_path }}"
+      state: directory
+      mode: '750'
+  - name: Upload compose files
+    ansible.builtin.copy:
+      src: "{{ local_repo }}/{{ item }}"
+      dest: "{{ remote_compose_path }}/{{ item }}"
+      mode: '640'
+    loop:
+      - docker-compose.yml
+      - docker-compose.prod.yml
   - name: Start Docker services
-    delegate_to: localhost
     community.docker.docker_compose_v2:
       # Images are built and pushed to GHCR by catshi's GitHub Actions workflow.
       build: never
       pull: missing
-      project_src: "{{ local_repo }}"
-      docker_host: "ssh://ktrieu@{{ ansible_host }}"
+      project_src: "{{ remote_compose_path }}"
       files:
         - docker-compose.yml
         - docker-compose.prod.yml
