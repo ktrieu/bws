@@ -92,6 +92,8 @@
     loop:
       - docker-compose.yml
       - docker-compose.prod.yml
+  - name: Ensure shared Docker network exists
+    ansible.builtin.include_tasks: tasks/docker_network.yml
   - name: Start Docker services
     community.docker.docker_compose_v2:
       # Images are built and pushed to GHCR by catshi's GitHub Actions workflow.
@@ -115,6 +117,7 @@
       PROD_SQLITE_DIR: "{{ ansible_facts['user_dir'] }}/catshi/db/"
       POSTGRES_URL: "postgres://catshi:{{ secret_catshi_db_password }}@host.docker.internal:5432/catshi"
       FRONTEND_BASE_URL: "https://catshi.fun"
+      DOCKER_NETWORK: "{{ docker_network_name }}"
     register: compose_result
 
   handlers:

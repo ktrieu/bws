@@ -1,0 +1,15 @@
+# Ensures the Docker network shared by every project on this VPS exists, and
+# exposes its name as the `docker_network_name` fact so the including playbook
+# can hand it to its containers / compose files.
+#
+# Usage:
+#   - ansible.builtin.include_tasks: tasks/docker_network.yml
+#   - ... "{{ docker_network_name }}" ...
+- name: Expose shared Docker network name
+  ansible.builtin.set_fact:
+    docker_network_name: bws
+
+- name: "Create shared Docker network {{ docker_network_name }}"
+  community.docker.docker_network:
+    name: "{{ docker_network_name }}"
+    state: present
