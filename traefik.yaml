@@ -1,0 +1,33 @@
+- name: Deploy Traefik
+  hosts: vps
+  vars_files:
+    - vars/traefik.yml
+
+  tasks:
+  - name: Ensure shared Docker network exists
+    ansible.builtin.include_tasks: tasks/docker_network.yml
+  - name: Run Traefik
+    community.docker.docker_container:
+      name: traefik
+      image: "{{ traefik_image }}"
+      restart_policy: unless-stopped
+      networks:
+        - name: "{{ docker_network_name }}"
+      ports:
+        # Loopback only: nginx sits in front and is the only thing that should reach this.
+        - "127.0.0.1:{{ traefik_http_port }}:80"
+      volumes:
+        # Read-only, but still effectively root on the host. Fine for this VPS;
+        # put a docker-socket-proxy in between if that ever stops being true.
+        - /var/run/docker.sock:/var/run/docker.sock:ro
+      command:
+        - --providers.docker=true
+        # Containers must opt in with the `traefik.enable=true` label.
+        - --providers.docker.exposedbydefault=false
+        # Every project joins this network, so Traefik can reach containers across compose projects.
+        - --providers.docker.network={{ docker_network_name }}
+        - --entrypoints.web.address=:80
+        # nginx terminates TLS and forwards from the host via the Docker gateway,
+        # so trust its X-Forwarded-* headers (notably X-Forwarded-Proto: https).
+        - --entrypoints.web.forwardedHeaders.trustedIPs=127.0.0.1/32,172.16.0.0/12
+      state: started

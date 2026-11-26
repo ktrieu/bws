@@ -1,0 +1,7 @@
+# Shared between traefik.yaml and every app playbook whose nginx config
+# forwards to Traefik, so they agree on where Traefik is listening.
+#
+# During the nginx -> Traefik migration, nginx still owns 80/443 and
+# terminates TLS, then proxies migrated hostnames to this loopback port.
+traefik_http_port: 8000
+traefik_image: traefik:v3.2
