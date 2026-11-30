@@ -14,3 +14,7 @@ static_sites:
     repo: ktrieu/jlms
     server_name: johnlazeez.com
     not_found_page: /404/index.html
+  - name: new-website
+    repo: ktrieu/new-website
+    server_name: kevintrieu.com
+    not_found_page: /404/index.html
