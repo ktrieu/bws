@@ -7,6 +7,9 @@
     # Bobbie's API isn't a public endpoint (no frontend, no nginx proxy). This
     # port only needs to be free on the VPS and distinct from catshi's 12001/12002.
     bobbie_api_port: 12003
+    remote_compose_path: "{{ ansible_facts['user_dir'] }}/bobbie-compose"
+    # secret_ghcr_token (vault) is a GitHub PAT for this user with the read:packages scope.
+    ghcr_username: ktrieu
   vars_files:
     - vault.yml
 
@@ -19,12 +22,52 @@
       version: master
       update: yes
     register: git_result
-  - name: Start Docker services
+  # CI builds the images after a push, so wait until all of them exist for this commit.
+  # The packages are private, so ask the GitHub Packages API (which takes the PAT directly)
+  # whether a version tagged with this commit's SHA exists yet.
+  - name: Wait for GHCR images to be published
     delegate_to: localhost
+    ansible.builtin.uri:
+      url: "https://api.github.com/users/{{ ghcr_username }}/packages/container/bobbie-{{ item }}/versions?per_page=100"
+      headers:
+        Authorization: "Bearer {{ secret_ghcr_token }}"
+        Accept: application/vnd.github+json
+      status_code: [200, 404]
+    loop: [api, bot, migrate]
+    register: image_check
+    until: >-
+      image_check.status == 200 and
+      ('sha-' ~ git_result.after) in (image_check.json | map(attribute='metadata.container.tags') | flatten)
+    retries: 40
+    delay: 30
+  # Images come prebuilt from GHCR, so the VPS only needs the compose files, not the whole repo.
+  - name: Create remote compose directory
+    ansible.builtin.file:
+      path: "{{ remote_compose_path }}"
+      state: directory
+      mode: '750'
+  - name: Upload compose files
+    ansible.builtin.copy:
+      src: "{{ local_repo }}/{{ item }}"
+      dest: "{{ remote_compose_path }}/{{ item }}"
+      mode: '640'
+    loop:
+      - docker-compose.yml
+      - docker-compose.prod.yml
+  - name: Ensure shared Docker network exists
+    ansible.builtin.include_tasks: tasks/docker_network.yml
+  - name: Log in to GHCR so the VPS can pull private images
+    community.docker.docker_login:
+      registry_url: ghcr.io
+      username: "{{ ghcr_username }}"
+      password: "{{ secret_ghcr_token }}"
+    no_log: true
+  - name: Start Docker services
     community.docker.docker_compose_v2:
-      build: always
-      project_src: "{{ local_repo }}"
-      docker_host: "ssh://ktrieu@{{ ansible_host }}"
+      # Images are built and pushed to GHCR by bobbie's GitHub Actions workflow.
+      build: never
+      pull: missing
+      project_src: "{{ remote_compose_path }}"
       files:
         - docker-compose.yml
         - docker-compose.prod.yml
@@ -33,9 +76,11 @@
     environment:
       DISCORD_TOKEN: "{{ secret_bobbie_discord_token }}"
       GUILD_ID: "{{ bobbie_guild_id }}"
-      SQLX_OFFLINE: true
+      # CI tags images with the full commit SHA, so this pins the deploy to the checked-out commit.
+      BOBBIE_IMAGE_TAG: "sha-{{ git_result.after }}"
       API_PORT: "{{ bobbie_api_port }}"
       DATABASE_URL: "postgres://bobbie:{{ secret_bobbie_db_password }}@host.docker.internal:5432/bobbie"
+      DOCKER_NETWORK: "{{ docker_network_name }}"
     register: compose_result
   - name: Show deployed commit
     ansible.builtin.debug:
