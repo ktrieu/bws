@@ -1,0 +1,30 @@
+# nginx config for the shared static-sites container, one server block per site in vars/static_sites.yml.
+# Traefik routes each site's hostname here with the Host header intact, and nginx picks the site by server_name.
+# TLS and the HTTP -> HTTPS redirect happen in host nginx, in front of Traefik, so this only speaks plain HTTP.
+
+# Hostnames that aren't configured get nothing.
+server {
+  listen 80 default_server;
+  return 404;
+}
+{% for site in static_sites %}
+
+server {
+  listen 80;
+  server_name {{ site.server_name }};
+
+  root /srv/sites/{{ site.name }};
+  index index.html index.htm;
+
+  # Directory redirects (/foo -> /foo/) would otherwise be absolute and point at
+  # http://<host>:80, since this nginx doesn't know it's behind a TLS proxy.
+  absolute_redirect off;
+{% if site.not_found_page is defined %}
+  error_page 404 {{ site.not_found_page }};
+{% endif %}
+
+  location / {
+    try_files $uri $uri/ =404;
+  }
+}
+{% endfor %}

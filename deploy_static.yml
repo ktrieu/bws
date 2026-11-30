@@ -1,56 +1,136 @@
-- name: Deploy JLMS 
+# Deploys every site in vars/static_sites.yml into one shared nginx container behind Traefik.
+# Host nginx terminates TLS for each site and proxies to Traefik, which routes to the container.
+# Requires traefik.yaml to have been run.
+#
+#   ansible-playbook deploy_static.yml                              # latest release of every site
+#   ansible-playbook deploy_static.yml -e site=jlms                 # latest release of one site
+#   ansible-playbook deploy_static.yml -e site=jlms -e sha=a559aa0  # the release built from that commit
+#
+# The container config, Traefik routes and host nginx configs always cover every site;
+# `site` only limits which sites get a new release.
+- name: Deploy static sites
   hosts: vps
   vars:
-    app_name: jlms
-    git_repo: git@github.com:ktrieu/jlms.git
-    build_commands: 
-      - "npm install"
-      - "npm run build"
-    artifact_location: "_site/"
-    local_path: "./build-cache/{{ app_name }}"
-    remote_path: "{{ ansible_facts['user_dir'] }}/{{ app_name }}"
-    server_name: johnlazeez.com
-    not_found_page: /404/index.html
-    enable_https: true
+    static_sites_root: "{{ ansible_facts['user_dir'] }}/static-sites"
+    static_sites_container: static-sites
+    static_sites_image: nginx:stable-alpine
+    release_sha: "{{ sha | default('') | string | lower }}"
+    target_sites: "{{ (static_sites | selectattr('name', 'equalto', site) | list) if site is defined else static_sites }}"
+    # One router per site, all pointing at the container's single service. Built in a loop
+    # because Ansible doesn't template dict keys, and the router names come from the site list.
+    static_sites_labels: >-
+      {%- set labels = {
+        'traefik.enable': 'true',
+        'traefik.http.services.static-sites.loadbalancer.server.port': '80',
+      } -%}
+      {%- for s in static_sites -%}
+      {%- set _ = labels.update({
+        'traefik.http.routers.' ~ s.name ~ '.rule': 'Host(`' ~ s.server_name ~ '`)',
+        'traefik.http.routers.' ~ s.name ~ '.entrypoints': 'web',
+        'traefik.http.routers.' ~ s.name ~ '.service': 'static-sites',
+      }) -%}
+      {%- endfor -%}
+      {{ labels }}
   vars_files:
     - vault.yml
     - vars/certbot.yml
+    - vars/traefik.yml
+    - vars/static_sites.yml
 
   tasks:
-    - name: Update repository locally
-      delegate_to: localhost
-      ansible.builtin.git:
-        repo: "{{ git_repo }}"
-        dest: "{{ local_path }}"
-        version: master
-        update: yes
-      register: git_result
-    - name: Build application
-      delegate_to: localhost
-      ansible.builtin.command:
-        cmd: "{{ item }}"
-        chdir: "{{ local_path }}"
-      loop: "{{ build_commands }}"
-      when: git_result.changed
-    - name: Upload build output
-      ansible.posix.synchronize:
-        src: "{{ local_path }}/{{ artifact_location }}"
-        dest: "{{ remote_path }}"
-      when: git_result.changed
-    - name: Add ownership to root folder
+    - name: Check command-line options
+      ansible.builtin.assert:
+        that:
+          - site is not defined or target_sites | length > 0
+          - not release_sha or site is defined
+          - not release_sha or release_sha is match('^[0-9a-f]{7,40}$')
+        fail_msg: >-
+          `site` must be one of {{ static_sites | map(attribute='name') | join(', ') }};
+          `sha` needs `site` too, and must be at least 7 hex characters of a commit hash.
+        quiet: true
+
+    - name: Install unzip for unpacking releases
+      become: true
+      ansible.builtin.apt:
+        name: unzip
+        state: present
+
+    # 755: the container's nginx runs as its own uid, so it can't rely on group
+    # membership the way host nginx (www-data in this user's group) does.
+    - name: Create static sites directories
       ansible.builtin.file:
-        path: "{{ remote_path }}"
-        mode: '750'
-      when: git_result.changed
-    - name: Issue HTTPS certificate
+        path: "{{ item }}"
+        state: directory
+        mode: '755'
+      loop:
+        - "{{ static_sites_root }}"
+        - "{{ static_sites_root }}/nginx"
+        - "{{ static_sites_root }}/sites"
+
+    - name: Deploy site releases
+      ansible.builtin.include_tasks: tasks/static_site_release.yml
+      loop: "{{ target_sites }}"
+      loop_control:
+        loop_var: static_site
+        label: "{{ static_site.name }}"
+
+    # The whole directory is mounted, not just the file: Ansible replaces files by renaming
+    # a new one over them, which a single-file bind mount wouldn't pick up.
+    - name: Deploy nginx config for the static sites container
+      ansible.builtin.template:
+        src: templates/static_container_nginx.j2
+        dest: "{{ static_sites_root }}/nginx/sites.conf"
+        mode: '644'
+      register: container_conf_result
+
+    # The image's own default.conf would otherwise be hidden by the conf.d mount anyway.
+    - name: Remove stale default nginx config
+      ansible.builtin.file:
+        path: "{{ static_sites_root }}/nginx/default.conf"
+        state: absent
+
+    - name: Ensure shared Docker network exists
+      ansible.builtin.include_tasks: tasks/docker_network.yml
+
+    # sites/ is bind-mounted as a whole, so new releases go live without touching
+    # the container. Changing the site list changes the labels, which recreates it.
+    - name: Run static sites container
+      community.docker.docker_container:
+        name: "{{ static_sites_container }}"
+        image: "{{ static_sites_image }}"
+        restart_policy: unless-stopped
+        networks:
+          - name: "{{ docker_network_name }}"
+        volumes:
+          - "{{ static_sites_root }}/sites:/srv/sites:ro"
+          - "{{ static_sites_root }}/nginx:/etc/nginx/conf.d:ro"
+        labels: "{{ static_sites_labels }}"
+        state: started
+      register: container_result
+
+    - name: Reload nginx in the static sites container
+      community.docker.docker_container_exec:
+        container: "{{ static_sites_container }}"
+        command: nginx -s reload
+      when: container_conf_result.changed and not container_result.changed
+
+    - name: Issue HTTPS certificates
       ansible.builtin.include_tasks: tasks/certbot_issue.yml
+      loop: "{{ static_sites }}"
+      loop_control:
+        label: "{{ item.server_name }}"
       vars:
-        cert_domain: "{{ server_name }}"
-    - name: Deploy Nginx template to remote
+        cert_domain: "{{ item.server_name }}"
+
+    - name: Deploy host nginx configs
       become: true
       ansible.builtin.template:
         src: templates/static_nginx.j2
-        dest: "/etc/nginx/conf.d/{{ app_name }}.conf"
+        dest: "/etc/nginx/conf.d/{{ static_site.name }}.conf"
+      loop: "{{ static_sites }}"
+      loop_control:
+        loop_var: static_site
+        label: "{{ static_site.name }}"
       notify:
         - Reload Nginx
 

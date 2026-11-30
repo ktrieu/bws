@@ -1,0 +1,16 @@
+# Every static site served by the shared static-sites nginx container (see deploy_static.yml).
+#
+# Each site's GitHub repo must publish its built output as a zip on a GitHub release,
+# with the release's target_commitish set to the commit it was built from
+# (jlms's build-release.yml workflow does this on every push to master).
+#
+#   name:           Directory name on the VPS and Traefik router name. Must be unique.
+#   repo:           GitHub owner/repo to pull releases from. Must be public.
+#   server_name:    Hostname the site is served on.
+#   asset:          Release asset holding the built site. Optional, defaults to site.zip.
+#   not_found_page: Optional path within the site to serve for 404s.
+static_sites:
+  - name: jlms
+    repo: ktrieu/jlms
+    server_name: johnlazeez.com
+    not_found_page: /404/index.html

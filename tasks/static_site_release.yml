@@ -1,0 +1,70 @@
+# Downloads one static site's GitHub release into {{ static_sites_root }}/sites/<name>/,
+# replacing whatever it was serving. Runs on every deploy, even if that release is already live.
+# Included in a loop by deploy_static.yml, with `static_site` set to an entry of `static_sites`.
+#
+# The facts set here are host-wide and outlive this file: each pass overwrites them before
+# using them, but after the loop they still hold the last site's values.
+
+# The GitHub API's unauthenticated limit is 60 requests/hour, which is plenty for this.
+- name: "Look up {{ static_site.name }} release"
+  delegate_to: localhost
+  ansible.builtin.uri:
+    url: "https://api.github.com/repos/{{ static_site.repo }}/releases{{ '?per_page=100' if release_sha else '/latest' }}"
+    headers:
+      Accept: application/vnd.github+json
+  register: release_lookup
+
+- name: "Pick {{ static_site.name }} release"
+  ansible.builtin.set_fact:
+    static_site_release: >-
+      {{ (release_lookup.json | selectattr('target_commitish', 'match', release_sha) | first | default(None))
+         if release_sha else release_lookup.json }}
+
+- name: "Check a {{ static_site.name }} release was found"
+  ansible.builtin.assert:
+    that: static_site_release is not none
+    fail_msg: "No release of {{ static_site.repo }} built from {{ release_sha }} among its 100 most recent releases."
+    quiet: true
+
+- name: "Set {{ static_site.name }} release facts"
+  ansible.builtin.set_fact:
+    static_site_tag: "{{ static_site_release.tag_name }}"
+    static_site_dir: "{{ static_sites_root }}/sites/{{ static_site.name }}"
+    static_site_asset_url: >-
+      {{ static_site_release.assets
+         | selectattr('name', 'equalto', static_site.asset | default('site.zip'))
+         | map(attribute='browser_download_url') | first | default('') }}
+
+- name: "Check {{ static_site_tag }} has a {{ static_site.asset | default('site.zip') }} asset"
+  ansible.builtin.assert:
+    that: static_site_asset_url | length > 0
+    fail_msg: "Release {{ static_site_tag }} of {{ static_site.repo }} has no {{ static_site.asset | default('site.zip') }} asset."
+    quiet: true
+
+# Unzip next to the live site and swap it in, so a failed download leaves the old site untouched.
+- name: "Download {{ static_site_tag }}"
+  vars:
+    new_dir: "{{ static_sites_root }}/sites/.{{ static_site.name }}.new"
+  block:
+    - name: Clear any leftover download
+      ansible.builtin.file:
+        path: "{{ new_dir }}"
+        state: absent
+    - name: Create download directory
+      ansible.builtin.file:
+        path: "{{ new_dir }}"
+        state: directory
+        mode: '755'
+    - name: Download and unzip release
+      ansible.builtin.unarchive:
+        src: "{{ static_site_asset_url }}"
+        dest: "{{ new_dir }}"
+        remote_src: true
+    # The site 404s for the instant between these two commands.
+    - name: Swap in new release
+      ansible.builtin.shell:
+        cmd: rm -rf "{{ static_site_dir }}" && mv "{{ new_dir }}" "{{ static_site_dir }}"
+
+- name: "Show deployed {{ static_site.name }} release"
+  ansible.builtin.debug:
+    msg: "Deployed {{ static_site.name }} {{ static_site_tag }}"

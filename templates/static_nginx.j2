@@ -1,7 +1,7 @@
+{# Host nginx config for one static site. Rendered per entry of static_sites, as `static_site`. #}
 server {
   listen 80;
-  server_name {{ server_name }};
-{% if enable_https | default(false) %}
+  server_name {{ static_site.server_name }};
 
   location / {
     return 301 https://$host$request_uri;
@@ -10,18 +10,17 @@ server {
 
 server {
   listen 443 ssl;
-  server_name {{ server_name }};
+  server_name {{ static_site.server_name }};
 
-  ssl_certificate /etc/letsencrypt/live/{{ server_name }}/fullchain.pem;
-  ssl_certificate_key /etc/letsencrypt/live/{{ server_name }}/privkey.pem;
-{% endif %}
+  ssl_certificate /etc/letsencrypt/live/{{ static_site.server_name }}/fullchain.pem;
+  ssl_certificate_key /etc/letsencrypt/live/{{ static_site.server_name }}/privkey.pem;
 
-  root {{ remote_path }};
-  index index.html index.htm;
-{% if not_found_page is defined %}
-  error_page 404 {{ not_found_page }};
-{% endif %}
+  # Traefik routes on the Host header to the static-sites container (see its labels in deploy_static.yml).
   location / {
-    try_files $uri $uri/ =404;
+    proxy_pass http://127.0.0.1:{{ traefik_http_port }};
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
   }
 }
