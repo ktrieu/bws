@@ -6,10 +6,6 @@
     remote_compose_path: "{{ ansible_facts['user_dir'] }}/catshi-compose"
     catshi_api_port: 12001
     catshi_frontend_port: 12002
-    # Send catshi.fun through Traefik instead of straight to the frontend's host port.
-    # Requires traefik.yaml to have been run and catshi-frontend to carry Traefik labels.
-    # Flip back to false to roll back to direct proxying.
-    catshi_via_traefik: true
   vars_files:
     - vault.yml
     - vars/certbot.yml
