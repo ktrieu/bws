@@ -2,14 +2,11 @@
   hosts: vps
   vars:
     local_repo: "./build-cache/catshi"
-    web_server_name: catshi.fun
     remote_compose_path: "{{ ansible_facts['user_dir'] }}/catshi-compose"
     catshi_api_port: 12001
     catshi_frontend_port: 12002
   vars_files:
     - vault.yml
-    - vars/certbot.yml
-    - vars/traefik.yml
 
   tasks:
   - name: Update repository locally
@@ -20,17 +17,6 @@
       version: master
       update: yes
     register: git_result
-  - name: Issue HTTPS certificate for frontend
-    ansible.builtin.include_tasks: tasks/certbot_issue.yml
-    vars:
-      cert_domain: "{{ web_server_name }}"
-  - name: Deploy Nginx template for frontend
-    become: true
-    ansible.builtin.template:
-      src: templates/catshi_nginx.j2
-      dest: /etc/nginx/conf.d/catshi.conf
-    notify:
-      - Reload Nginx
   # CI builds the images after a push, so wait until all of them exist for this commit.
   - name: Wait for GHCR images to be published
     delegate_to: localhost
@@ -91,10 +77,3 @@
   - name: Show deployed commit
     ansible.builtin.debug:
       msg: "Deployed catshi {{ git_result.after }} (previously {{ git_result.before }})"
-
-  handlers:
-    - name: Reload Nginx
-      become: true
-      ansible.builtin.service:
-        name: nginx
-        state: restarted

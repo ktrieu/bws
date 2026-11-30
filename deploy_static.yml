@@ -1,12 +1,11 @@
-# Deploys every site in vars/static_sites.yml into one shared nginx container behind Traefik.
-# Host nginx terminates TLS for each site and proxies to Traefik, which routes to the container.
-# Requires traefik.yaml to have been run.
+# Deploys every site in vars/static_sites.yml into one shared nginx container behind Traefik,
+# which terminates TLS for each site and routes to the container. Requires traefik.yaml to have been run.
 #
 #   ansible-playbook deploy_static.yml                              # latest release of every site
 #   ansible-playbook deploy_static.yml -e site=jlms                 # latest release of one site
 #   ansible-playbook deploy_static.yml -e site=jlms -e sha=a559aa0  # the release built from that commit
 #
-# The container config, Traefik routes and host nginx configs always cover every site;
+# The container config and Traefik routes always cover every site;
 # `site` only limits which sites get a new release.
 - name: Deploy static sites
   hosts: vps
@@ -26,15 +25,11 @@
       {%- for s in static_sites -%}
       {%- set _ = labels.update({
         'traefik.http.routers.' ~ s.name ~ '.rule': 'Host(`' ~ s.server_name ~ '`)',
-        'traefik.http.routers.' ~ s.name ~ '.entrypoints': 'web',
         'traefik.http.routers.' ~ s.name ~ '.service': 'static-sites',
       }) -%}
       {%- endfor -%}
       {{ labels }}
   vars_files:
-    - vault.yml
-    - vars/certbot.yml
-    - vars/traefik.yml
     - vars/static_sites.yml
 
   tasks:
@@ -55,8 +50,7 @@
         name: unzip
         state: present
 
-    # 755: the container's nginx runs as its own uid, so it can't rely on group
-    # membership the way host nginx (www-data in this user's group) does.
+    # 755: the container's nginx runs as its own uid, so it needs world read access.
     - name: Create static sites directories
       ansible.builtin.file:
         path: "{{ item }}"
@@ -113,30 +107,3 @@
         container: "{{ static_sites_container }}"
         command: nginx -s reload
       when: container_conf_result.changed and not container_result.changed
-
-    - name: Issue HTTPS certificates
-      ansible.builtin.include_tasks: tasks/certbot_issue.yml
-      loop: "{{ static_sites }}"
-      loop_control:
-        label: "{{ item.server_name }}"
-      vars:
-        cert_domain: "{{ item.server_name }}"
-
-    - name: Deploy host nginx configs
-      become: true
-      ansible.builtin.template:
-        src: templates/static_nginx.j2
-        dest: "/etc/nginx/conf.d/{{ static_site.name }}.conf"
-      loop: "{{ static_sites }}"
-      loop_control:
-        loop_var: static_site
-        label: "{{ static_site.name }}"
-      notify:
-        - Reload Nginx
-
-  handlers:
-    - name: Reload Nginx
-      become: true
-      ansible.builtin.service:
-        name: nginx
-        state: restarted

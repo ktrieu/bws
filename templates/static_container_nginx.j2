@@ -1,6 +1,6 @@
 # nginx config for the shared static-sites container, one server block per site in vars/static_sites.yml.
 # Traefik routes each site's hostname here with the Host header intact, and nginx picks the site by server_name.
-# TLS and the HTTP -> HTTPS redirect happen in host nginx, in front of Traefik, so this only speaks plain HTTP.
+# TLS and the HTTP -> HTTPS redirect happen in Traefik, so this only speaks plain HTTP.
 
 # Hostnames that aren't configured get nothing.
 server {

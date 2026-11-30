@@ -1,33 +1,60 @@
 - name: Deploy Traefik
   hosts: vps
+  vars:
+    traefik_container: traefik
+    # Data directory for ACME state (acme.json holds the issued certificates and account key).
+    traefik_dir: "{{ ansible_facts['user_dir'] }}/traefik"
+    traefik_ports:
+      - "80:80"
+      - "443:443"
   vars_files:
+    - vault.yml
     - vars/traefik.yml
 
   tasks:
   - name: Ensure shared Docker network exists
     ansible.builtin.include_tasks: tasks/docker_network.yml
+  # Traefik creates acme.json itself with the 600 permissions it insists on.
+  - name: Create Traefik data directory
+    ansible.builtin.file:
+      path: "{{ traefik_dir }}"
+      state: directory
+      mode: '700'
   - name: Run Traefik
     community.docker.docker_container:
-      name: traefik
+      name: "{{ traefik_container }}"
       image: "{{ traefik_image }}"
       restart_policy: unless-stopped
       networks:
         - name: "{{ docker_network_name }}"
-      ports:
-        # Loopback only: nginx sits in front and is the only thing that should reach this.
-        - "127.0.0.1:{{ traefik_http_port }}:80"
+      ports: "{{ traefik_ports }}"
+      env:
+        # Used by the ACME DNS-01 challenge to create _acme-challenge TXT records.
+        PORKBUN_API_KEY: "{{ secret_porkbun_api_key }}"
+        PORKBUN_SECRET_API_KEY: "{{ secret_porkbun_secret_key }}"
       volumes:
         # Read-only, but still effectively root on the host. Fine for this VPS;
         # put a docker-socket-proxy in between if that ever stops being true.
         - /var/run/docker.sock:/var/run/docker.sock:ro
+        - "{{ traefik_dir }}:/data"
       command:
         - --providers.docker=true
         # Containers must opt in with the `traefik.enable=true` label.
         - --providers.docker.exposedbydefault=false
         # Every project joins this network, so Traefik can reach containers across compose projects.
         - --providers.docker.network={{ docker_network_name }}
+        # Plain HTTP only exists to redirect to HTTPS.
         - --entrypoints.web.address=:80
-        # nginx terminates TLS and forwards from the host via the Docker gateway,
-        # so trust its X-Forwarded-* headers (notably X-Forwarded-Proto: https).
-        - --entrypoints.web.forwardedHeaders.trustedIPs=127.0.0.1/32,172.16.0.0/12
+        - --entrypoints.web.http.redirections.entrypoint.to=websecure
+        - --entrypoints.web.http.redirections.entrypoint.scheme=https
+        # Routers without an entrypoints label land here, with TLS from Let's Encrypt,
+        # so a project only needs `traefik.enable`, a Host rule and its port.
+        - --entrypoints.websecure.address=:443
+        - --entrypoints.websecure.asDefault=true
+        - --entrypoints.websecure.http.tls.certresolver=letsencrypt
+        # DNS-01 needs no inbound traffic, so certificates can be issued before Traefik is public.
+        - --certificatesresolvers.letsencrypt.acme.email={{ acme_email }}
+        - --certificatesresolvers.letsencrypt.acme.storage=/data/acme.json
+        - --certificatesresolvers.letsencrypt.acme.dnschallenge.provider=porkbun
       state: started
+    no_log: true
