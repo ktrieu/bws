@@ -70,7 +70,7 @@
       CATSHI_IMAGE_TAG: "sha-{{ git_result.after }}"
       API_PORT: "{{ catshi_api_port }}"
       FRONTEND_PORT: "{{ catshi_frontend_port }}"
-      POSTGRES_URL: "postgres://catshi:{{ secret_catshi_db_password }}@host.docker.internal:5432/catshi"
+      POSTGRES_URL: "postgres://catshi:{{ secret_catshi_db_password }}@postgres:5432/catshi"
       FRONTEND_BASE_URL: "https://catshi.fun"
       DOCKER_NETWORK: "{{ docker_network_name }}"
     register: compose_result

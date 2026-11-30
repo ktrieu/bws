@@ -1,11 +1,14 @@
 - name: Setup PostgreSQL
   hosts: vps
-  become: true
   vars:
-    # become_user: postgres below is a non-root become; without pipelining, Ansible
-    # uploads modules to a temp dir under the connecting user's home which the
-    # postgres user can't read, causing a "become an unprivileged user" failure.
-    ansible_pipelining: true
+    postgres_container: postgres
+    postgres_image: postgres:19
+    postgres_dir: "{{ ansible_facts['user_dir'] }}/postgres"
+    # UID/GID of the postgres user inside the official image.
+    postgres_container_uid: 999
+    # Loopback only, so Ansible on the host can manage roles/databases. Not 5432,
+    # which the old native Postgres holds until postgres_migrate.yaml stops it.
+    postgres_host_port: 5433
     postgres_db_backup_retention_days: 14
     postgres_databases:
       - name: catshi
@@ -17,71 +20,76 @@
   vars_files:
     - vault.yml
 
+  module_defaults:
+    group/community.postgresql.all:
+      login_host: 127.0.0.1
+      login_port: "{{ postgres_host_port }}"
+      login_user: postgres
+      login_password: "{{ secret_postgres_admin_password }}"
+
   tasks:
-    - name: Install PostgreSQL
+    - name: Install psycopg2 for the community.postgresql modules
+      become: true
       ansible.builtin.apt:
-        name:
-          - postgresql
-          - postgresql-contrib
-          - python3-psycopg2
+        name: python3-psycopg2
         state: present
         update_cache: true
 
-    - name: Ensure PostgreSQL is started and enabled
-      ansible.builtin.systemd:
-        name: postgresql
+    - name: Ensure shared Docker network exists
+      ansible.builtin.include_tasks: tasks/docker_network.yml
+
+    - name: Create PostgreSQL directory
+      ansible.builtin.file:
+        path: "{{ postgres_dir }}"
+        state: directory
+        mode: '0700'
+
+    # The container's postgres user has to be able to enter the mount point.
+    - name: Create PostgreSQL data directory
+      become: true
+      ansible.builtin.file:
+        path: "{{ postgres_dir }}/data"
+        state: directory
+        owner: "{{ postgres_container_uid }}"
+        group: "{{ postgres_container_uid }}"
+        mode: '0700'
+
+    - name: Run PostgreSQL
+      community.docker.docker_container:
+        name: "{{ postgres_container }}"
+        image: "{{ postgres_image }}"
+        restart_policy: unless-stopped
+        # Containers reach it at postgres:5432 over the shared network; the host
+        # gets a loopback-only port that nothing off the machine can reach.
+        networks:
+          - name: "{{ docker_network_name }}"
+        ports:
+          - "127.0.0.1:{{ postgres_host_port }}:5432"
+        env:
+          # Only read when the data directory is first initialized.
+          POSTGRES_PASSWORD: "{{ secret_postgres_admin_password }}"
+        volumes:
+          # Postgres 18+ images keep data in a major-version subdirectory
+          # (/var/lib/postgresql/<major>/docker), so mount the parent, not .../data.
+          - "{{ postgres_dir }}/data:/var/lib/postgresql"
+        healthcheck:
+          # Over TCP, so the socket-only temporary server used during first-time init doesn't count.
+          test: ["CMD-SHELL", "pg_isready -h localhost -U postgres"]
+          interval: 5s
+          timeout: 5s
+          retries: 10
         state: started
-        enabled: true
+      no_log: true
 
-    - name: Allow all listen addresses
-      become_user: postgres
-      community.postgresql.postgresql_alter_system:
-        param: listen_addresses
-        value: "*"
-      notify: Restart PostgreSQL
-
-    - name: Require SCRAM password hashing for new roles
-      become_user: postgres
-      community.postgresql.postgresql_alter_system:
-        param: password_encryption
-        value: scram-sha-256
-
-    - name: Look up the pg_hba.conf path
-      become_user: postgres
-      community.postgresql.postgresql_query:
-        query: "SHOW hba_file"
-      register: pg_hba_file_result
-
-    - name: Require SCRAM authentication for local TCP connections
-      become_user: postgres
-      community.postgresql.postgresql_pg_hba:
-        dest: "{{ pg_hba_file_result.query_result[0].hba_file }}"
-        contype: host
-        address: "{{ item }}"
-        databases: all
-        users: all
-        method: scram-sha-256
-      loop:
-        - 127.0.0.1/32
-        - ::1/128
-      notify: Reload PostgreSQL
-
-    - name: Allow the Docker bridge network to reach each database
-      become_user: postgres
-      community.postgresql.postgresql_pg_hba:
-        dest: "{{ pg_hba_file_result.query_result[0].hba_file }}"
-        contype: host
-        address: 172.16.0.0/12
-        databases: "{{ item.name }}"
-        users: "{{ item.user }}"
-        method: scram-sha-256
-      loop: "{{ postgres_databases }}"
-      loop_control:
-        label: "{{ item.name }}"
-      notify: Reload PostgreSQL
+    - name: Wait for PostgreSQL to become healthy
+      community.docker.docker_container_info:
+        name: "{{ postgres_container }}"
+      register: postgres_info
+      until: postgres_info.container.State.Health.Status == 'healthy'
+      retries: 30
+      delay: 2
 
     - name: Create database users
-      become_user: postgres
       community.postgresql.postgresql_user:
         name: "{{ item.user }}"
         password: "{{ item.password }}"
@@ -91,7 +99,6 @@
         label: "{{ item.name }}"
 
     - name: Create databases
-      become_user: postgres
       community.postgresql.postgresql_db:
         name: "{{ item.name }}"
         owner: "{{ item.user }}"
@@ -101,36 +108,27 @@
         label: "{{ item.name }}"
 
     - name: Ensure database backup directories exist
+      tags: backups
+      become: true
       ansible.builtin.file:
         path: "{{ ansible_facts['user_dir'] }}/{{ item.name }}/db_backups"
         state: directory
-        owner: postgres
-        group: postgres
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
         mode: '0700'
       loop: "{{ postgres_databases }}"
       loop_control:
         label: "{{ item.name }}"
 
     - name: Configure daily database backups
+      tags: backups
       ansible.builtin.cron:
         name: "Backup {{ item.name }} PostgreSQL database"
-        user: postgres
         minute: "0"
         hour: "3"
         job: >-
-          pg_dump {{ item.name }} | gzip > {{ ansible_facts['user_dir'] }}/{{ item.name }}/db_backups/$(date +\%Y-\%m-\%d).sql.gz
+          docker exec {{ postgres_container }} pg_dump -U postgres {{ item.name }} | gzip > {{ ansible_facts['user_dir'] }}/{{ item.name }}/db_backups/$(date +\%Y-\%m-\%d).sql.gz
           && find {{ ansible_facts['user_dir'] }}/{{ item.name }}/db_backups -type f -mtime +{{ postgres_db_backup_retention_days }} -delete
       loop: "{{ postgres_databases }}"
       loop_control:
         label: "{{ item.name }}"
-
-  handlers:
-    - name: Restart PostgreSQL
-      ansible.builtin.systemd:
-        name: postgresql
-        state: restarted
-
-    - name: Reload PostgreSQL
-      ansible.builtin.systemd:
-        name: postgresql
-        state: reloaded

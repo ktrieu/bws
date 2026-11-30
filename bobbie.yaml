@@ -79,7 +79,7 @@
       # CI tags images with the full commit SHA, so this pins the deploy to the checked-out commit.
       BOBBIE_IMAGE_TAG: "sha-{{ git_result.after }}"
       API_PORT: "{{ bobbie_api_port }}"
-      DATABASE_URL: "postgres://bobbie:{{ secret_bobbie_db_password }}@host.docker.internal:5432/bobbie"
+      DATABASE_URL: "postgres://bobbie:{{ secret_bobbie_db_password }}@postgres:5432/bobbie"
       DOCKER_NETWORK: "{{ docker_network_name }}"
     register: compose_result
   - name: Show deployed commit

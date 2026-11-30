@@ -1,0 +1,125 @@
+# One-off: move catshi and bobbie from the native (apt) Postgres 18 to the
+# Dockerized Postgres in postgres.yaml.
+#
+#   ansible-playbook postgres_migrate.yaml
+#   ansible-playbook catshi.yaml && ansible-playbook bobbie.yaml
+#
+# The apps are down from the first play until they are redeployed. Native
+# Postgres is stopped and disabled only after the row counts match, and its
+# data is left on disk for rollback (systemctl enable --now postgresql and
+# point the URLs back at host.docker.internal).
+
+- name: Dump native PostgreSQL
+  hosts: vps
+  become: true
+  vars_files:
+    - vault.yml
+  vars:
+    migration_dir: "{{ ansible_facts['user_dir'] }}/postgres-migration"
+    local_backup_dir: "./build-cache/postgres-migration"
+    databases: [catshi, bobbie]
+    compose_projects: [catshi-compose, bobbie-compose]
+
+  tasks:
+    - name: Stop app containers so nothing writes during the dump
+      ansible.builtin.shell:
+        cmd: |
+          ids=$(docker ps -q --filter label=com.docker.compose.project={{ item }})
+          if [ -n "$ids" ]; then docker stop $ids; fi
+      loop: "{{ compose_projects }}"
+
+    - name: Create migration directory
+      ansible.builtin.file:
+        path: "{{ migration_dir }}"
+        state: directory
+        owner: "{{ ansible_user }}"
+        mode: '0700'
+
+    - name: Dump each database
+      ansible.builtin.shell:
+        cmd: runuser -u postgres -- pg_dump -Fc {{ item }} > {{ migration_dir }}/{{ item }}.dump
+      loop: "{{ databases }}"
+
+    - name: Copy dumps to the control machine
+      ansible.builtin.fetch:
+        src: "{{ migration_dir }}/{{ item }}.dump"
+        dest: "{{ local_backup_dir }}/"
+        flat: true
+      loop: "{{ databases }}"
+
+- name: Start Dockerized PostgreSQL
+  ansible.builtin.import_playbook: postgres.yaml
+
+- name: Restore into Dockerized PostgreSQL
+  hosts: vps
+  become: true
+  vars_files:
+    - vault.yml
+  vars:
+    migration_dir: "{{ ansible_facts['user_dir'] }}/postgres-migration"
+    databases:
+      - name: catshi
+        user: catshi
+      - name: bobbie
+        user: bobbie
+    # Exact row count of every user table, one "schema.table|count" line each.
+    count_rows_sql: >-
+      SELECT table_schema || '.' || table_name,
+        (xpath('/row/c/text()', query_to_xml(format('SELECT count(*) AS c FROM %I.%I', table_schema, table_name), false, true, '')))[1]::text::bigint
+      FROM information_schema.tables
+      WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('pg_catalog', 'information_schema')
+      ORDER BY 1
+
+  tasks:
+    # Single transaction: a failed restore leaves the database empty, so it can be rerun.
+    - name: Restore each database
+      ansible.builtin.shell:
+        cmd: >-
+          docker exec -i postgres pg_restore -U postgres -d {{ item.name }}
+          --no-owner --role={{ item.user }} --single-transaction --exit-on-error
+          < {{ migration_dir }}/{{ item.name }}.dump
+      loop: "{{ databases }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Count rows in native PostgreSQL
+      ansible.builtin.command:
+        argv: [runuser, -u, postgres, --, psql, -At, -d, "{{ item.name }}", -c, "{{ count_rows_sql }}"]
+      register: native_counts
+      changed_when: false
+      loop: "{{ databases }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Count rows in Dockerized PostgreSQL
+      ansible.builtin.command:
+        argv: [docker, exec, postgres, psql, -U, postgres, -At, -d, "{{ item.name }}", -c, "{{ count_rows_sql }}"]
+      register: docker_counts
+      changed_when: false
+      loop: "{{ databases }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Check row counts match
+      ansible.builtin.assert:
+        that: item.0.stdout == item.1.stdout
+        fail_msg: "Row counts differ for {{ item.0.item.name }}; native Postgres left running."
+        success_msg: "{{ item.0.item.name }}: {{ item.0.stdout_lines | length }} tables match"
+      loop: "{{ native_counts.results | zip(docker_counts.results) | list }}"
+      loop_control:
+        label: "{{ item.0.item.name }}"
+
+    - name: Remove the native backup cron jobs
+      ansible.builtin.cron:
+        name: "Backup {{ item.name }} PostgreSQL database"
+        user: postgres
+        state: absent
+      loop: "{{ databases }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Stop and disable native PostgreSQL
+      ansible.builtin.systemd:
+        name: postgresql
+        state: stopped
+        enabled: false
