@@ -110,6 +110,7 @@
       GUILD_ID: 1339973104444768276
       PURSER_DISCORD_TOKEN: "{{ secret_purser_discord_token }}"
       CF_ARCHIVE_CHANNEL_ID: 1489099725897601084
+      DAILY_DIGEST_CHANNEL_ID: 1516315819179642920
       # CI tags images with the full commit SHA, so this pins the deploy to the checked-out commit.
       CATSHI_IMAGE_TAG: "sha-{{ git_result.after }}"
       API_PORT: "{{ catshi_api_port }}"
