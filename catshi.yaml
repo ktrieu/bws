@@ -84,7 +84,6 @@
       CATSHI_IMAGE_TAG: "sha-{{ git_result.after }}"
       API_PORT: "{{ catshi_api_port }}"
       FRONTEND_PORT: "{{ catshi_frontend_port }}"
-      PROD_SQLITE_DIR: "{{ ansible_facts['user_dir'] }}/catshi/db/"
       POSTGRES_URL: "postgres://catshi:{{ secret_catshi_db_password }}@host.docker.internal:5432/catshi"
       FRONTEND_BASE_URL: "https://catshi.fun"
       DOCKER_NETWORK: "{{ docker_network_name }}"
