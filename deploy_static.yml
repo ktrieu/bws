@@ -30,6 +30,8 @@
       {%- endfor -%}
       {{ labels }}
   vars_files:
+    # Holds ansible_become_pass, which the apt task needs.
+    - vault.yml
     - vars/static_sites.yml
 
   tasks:
@@ -99,6 +101,10 @@
           - "{{ static_sites_root }}/sites:/srv/sites:ro"
           - "{{ static_sites_root }}/nginx:/etc/nginx/conf.d:ro"
         labels: "{{ static_sites_labels }}"
+        # By default extra labels on the running container count as a match, so removing
+        # a site or label here wouldn't recreate it and its Traefik routes would linger.
+        comparisons:
+          labels: strict
         state: started
       register: container_result
 
