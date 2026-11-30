@@ -120,6 +120,9 @@
       FRONTEND_BASE_URL: "https://catshi.fun"
       DOCKER_NETWORK: "{{ docker_network_name }}"
     register: compose_result
+  - name: Show deployed commit
+    ansible.builtin.debug:
+      msg: "Deployed catshi {{ git_result.after }} (previously {{ git_result.before }})"
 
   handlers:
     - name: Reload Nginx

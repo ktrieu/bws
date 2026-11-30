@@ -37,3 +37,6 @@
       API_PORT: "{{ bobbie_api_port }}"
       DATABASE_URL: "postgres://bobbie:{{ secret_bobbie_db_password }}@host.docker.internal:5432/bobbie"
     register: compose_result
+  - name: Show deployed commit
+    ansible.builtin.debug:
+      msg: "Deployed bobbie {{ git_result.after }} (previously {{ git_result.before }})"
